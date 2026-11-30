@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import https from 'https';
+import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -42,23 +42,21 @@ function validateVersion (version) {
 }
 
 /**
- * NapCat Vite Plugin: fetches latest GitHub tag (not release) and injects into import.meta.env
+ * NapCat Vite Plugin: resolves build version and injects into import.meta.env
  *
  * 版本号来源优先级:
- * 1. 环境变量 NAPCAT_VERSION (用于 CI 构建)
- * 2. 缓存的 GitHub tag
- * 3. 从 GitHub API 获取最新公开 tag（不携带 token）
- * 4. 兜底版本号: 1.0.0-dev
+ * 1. 环境变量 NAPCAT_VERSION (CI / Docker 构建推荐)
+ * 2. 本地 git tag (git describe --tags --abbrev=0，无需联网)
+ * 3. 本地缓存 .napcat-version.json
+ * 4. 兜底版本号: 4.18.42
  */
 export default function vitePluginNapcatVersion () {
   const pluginDir = path.resolve(__dirname, 'dist');
   const cacheFile = path.join(pluginDir, '.napcat-version.json');
-  const owner = 'NapNeko';
-  const repo = 'NapCatQQ';
   const maxAgeMs = 24 * 60 * 60 * 1000; // cache 1 day
   // CI 构建时可通过环境变量直接指定版本号
   const envVersion = process.env.NAPCAT_VERSION;
-  const fallbackVersion = '1.0.0-dev';
+  const fallbackVersion = '4.18.42';
 
   fs.mkdirSync(pluginDir, { recursive: true });
 
@@ -82,65 +80,42 @@ export default function vitePluginNapcatVersion () {
     } catch { }
   }
 
-  async function fetchLatestTag () {
-    const url = `https://api.github.com/repos/${owner}/${repo}/tags`;
-    return new Promise((resolve, reject) => {
-      const req = https.get(
-        url,
-        {
-          headers: {
-            'User-Agent': 'vite-plugin-napcat-version',
-            Accept: 'application/vnd.github.v3+json',
-          },
-        },
-        (res) => {
-          let data = '';
-          res.on('data', (c) => (data += c));
-          res.on('end', () => {
-            try {
-              const json = JSON.parse(data);
-              if (Array.isArray(json) && json[0]?.name) {
-                const tagName = json[0].name;
-                const { valid, normalized } = validateVersion(tagName);
-                if (valid) {
-                  resolve(normalized);
-                } else {
-                  console.warn(`[vite-plugin-napcat-version] Invalid tag format: ${tagName}, expected vX.X.X`);
-                  reject(new Error(`Invalid tag format: ${tagName}, expected vX.X.X`));
-                }
-              } else reject(new Error('Invalid GitHub tag response'));
-            } catch (e) {
-              reject(e);
-            }
-          });
-        }
-      );
-      req.on('error', reject);
-    });
+  function readGitTag () {
+    try {
+      const raw = execSync('git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*"', {
+        cwd: path.resolve(__dirname, '../..'),
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }).toString().trim();
+      const { valid, normalized } = validateVersion(raw);
+      return valid ? normalized : null;
+    } catch {
+      return null;
+    }
   }
 
   async function getVersion () {
-    // 优先使用环境变量指定的版本号 (CI 构建)
+    // 优先使用环境变量指定的版本号 (CI / Docker 构建)
     if (envVersion) {
       const { valid, normalized } = validateVersion(envVersion);
       if (valid) {
         console.log(`[vite-plugin-napcat-version] Using version from NAPCAT_VERSION env: ${normalized}`);
         return normalized;
       } else {
-        console.warn(`[vite-plugin-napcat-version] Invalid NAPCAT_VERSION format: ${envVersion}, falling back to fetch`);
+        console.warn(`[vite-plugin-napcat-version] Invalid NAPCAT_VERSION format: ${envVersion}, falling back`);
       }
+    }
+
+    const gitTag = readGitTag();
+    if (gitTag) {
+      writeCache(gitTag);
+      return gitTag;
     }
 
     const cached = readCache();
     if (cached) return cached;
-    try {
-      const tag = await fetchLatestTag();
-      writeCache(tag);
-      return tag;
-    } catch (e) {
-      console.warn('[vite-plugin-napcat-version] Failed to fetch tag:', e.message);
-      return cached ?? fallbackVersion;
-    }
+
+    return fallbackVersion;
   }
 
   let lastTag = null;
