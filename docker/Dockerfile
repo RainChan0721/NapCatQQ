@@ -37,6 +37,8 @@ ARG QQ_DEB_URL_ARM64=https://qqdl.gtimg.cn/qqfile/QQNT/9.9.37/beta/816b3c79/linu
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai \
+    LANG=zh_CN.UTF-8 \
+    LC_ALL=zh_CN.UTF-8 \
     HOME=/app \
     NAPCAT_MAIN_PATH=/app/napcat/napcat.mjs \
     LD_LIBRARY_PATH=/opt/QQ:/opt/QQ/resources/app:/opt/QQ/resources/app/sharp-lib
@@ -44,8 +46,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
+      dbus \
+      dbus-x11 \
+      dbus-user-session \
       ffmpeg \
       gosu \
+      locales \
+      procps \
       tini \
       tzdata \
       xvfb \
@@ -83,6 +90,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       xdg-utils \
     && ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime \
     && echo "${TZ}" > /etc/timezone \
+    && sed -i 's/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' /etc/locale.gen \
+    && sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
+    && locale-gen \
     && case "${TARGETARCH}" in \
          amd64) QQ_URL="${QQ_DEB_URL_AMD64}" ;; \
          arm64) QQ_URL="${QQ_DEB_URL_ARM64}" ;; \
