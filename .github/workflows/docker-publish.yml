@@ -1,12 +1,12 @@
-name: Build and Publish Docker Image
+name: Build and Publish Docker & Release
 
 on:
   workflow_dispatch:
     inputs:
       napcat_version:
-        description: 'NapCat build version (e.g. 4.18.42)'
+        description: 'Override NapCat version (leave empty to read from Git tag)'
         required: false
-        default: '4.18.42'
+        default: ''
         type: string
       qq_deb_url_amd64:
         description: 'Override LinuxQQ amd64 .deb URL (optional)'
@@ -23,35 +23,66 @@ on:
       - main
     tags:
       - 'v*'
-    paths:
-      - 'docker/**'
-      - 'packages/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - '.github/workflows/docker-publish.yml'
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
+  meta:
+    name: Resolve Version Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      image: ${{ steps.resolve.outputs.image }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolve dynamic version from Git tag
+        id: resolve
+        run: |
+          IS_TAG="false"
+          TAG_NAME=""
+          VERSION="${{ inputs.napcat_version }}"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            IS_TAG="true"
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if [ -z "${VERSION}" ]; then
+              VERSION="${GITHUB_REF_NAME#v}"
+            fi
+          fi
+
+          if [ -z "${VERSION}" ]; then
+            LATEST_TAG=$(git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*" 2>/dev/null || echo "")
+            if [ -n "${LATEST_TAG}" ]; then
+              VERSION="${LATEST_TAG#v}"
+            else
+              VERSION="0.0.0-dev"
+            fi
+          fi
+
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER_LOWER}/napcatqq" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION}, tag=${TAG_NAME}, is_tag=${IS_TAG}"
+
   docker:
+    name: Build and Push Multi-Arch Docker Image
+    needs: meta
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-
-      - name: Resolve version and build args
-        id: meta
-        run: |
-          VERSION="${{ inputs.napcat_version }}"
-          if [ -z "$VERSION" ]; then
-            LATEST_TAG=$(git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*" 2>/dev/null || echo "v4.18.42")
-            VERSION="${LATEST_TAG#v}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          echo "image=ghcr.io/${OWNER_LOWER}/napcatqq" >> "$GITHUB_OUTPUT"
+        with:
+          fetch-depth: 0
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -70,12 +101,14 @@ jobs:
         id: docker_meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.meta.outputs.image }}
+          images: ${{ needs.meta.outputs.image }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ needs.meta.outputs.is_tag == 'true' }}
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
@@ -86,9 +119,102 @@ jobs:
           push: true
           tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}
-          build-args: |
-            NAPCAT_VERSION=${{ steps.meta.outputs.version }}
-            ${{ inputs.qq_deb_url_amd64 != '' && format('QQ_DEB_URL_AMD64={0}', inputs.qq_deb_url_amd64) || '' }}
-            ${{ inputs.qq_deb_url_arm64 != '' && format('QQ_DEB_URL_ARM64={0}', inputs.qq_deb_url_arm64) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          build-args: |
+            NAPCAT_VERSION=${{ needs.meta.outputs.version }}
+            ${{ inputs.qq_deb_url_amd64 != '' && format('QQ_DEB_URL_AMD64={0}', inputs.qq_deb_url_amd64) || '' }}
+            ${{ inputs.qq_deb_url_arm64 != '' && format('QQ_DEB_URL_ARM64={0}', inputs.qq_deb_url_arm64) || '' }}
+
+  build-assets:
+    name: Build ${{ matrix.target.name }} Archive
+    needs: meta
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          - name: NapCat.Shell
+            build_cmd: build:shell
+            src_dir: packages/napcat-shell/dist
+          - name: NapCat.Framework
+            build_cmd: build:framework
+            src_dir: packages/napcat-framework/dist
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+          run_install: false
+
+      - name: Setup Node.js 20.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20.x
+          cache: 'pnpm'
+
+      - name: Install and build ${{ matrix.target.name }}
+        env:
+          NAPCAT_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build:webui
+          pnpm run ${{ matrix.target.build_cmd }}
+          pnpm run build:plugin-builtin
+          cd ${{ matrix.target.src_dir }}
+          npm pkg delete devDependencies
+          npm install --omit=dev --no-audit --no-fund
+          rm -f package-lock.json
+          zip -r "${GITHUB_WORKSPACE}/${{ matrix.target.name }}.zip" .
+
+      - name: Upload ${{ matrix.target.name }}.zip
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.target.name }}
+          path: ${{ matrix.target.name }}.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, docker, build-assets]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          IMAGE: ${{ needs.meta.outputs.image }}
+        run: |
+          cat << EOF > release-notes.md
+          ## Docker Image (linux/amd64 & linux/arm64)
+
+          \`\`\`bash
+          docker pull ${IMAGE}:${VERSION}
+          docker pull ${IMAGE}:latest
+          \`\`\`
+
+          ## Artifacts
+          - \`NapCat.Shell.zip\`: Standalone headless NapCat Shell package
+          - \`NapCat.Framework.zip\`: Desktop client injection package
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/*.zip --clobber
+          else
+            gh release create "${TAG}" release-assets/*.zip \
+              --title "NapCat ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi
